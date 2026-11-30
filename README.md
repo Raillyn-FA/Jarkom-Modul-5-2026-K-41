@@ -219,7 +219,7 @@ Hasil: Armisael (`10.84.4.83`, gateway `10.84.4.81`) berhasil ping ke Lilith `10
 ![Armisael](assets/Soal3/Armisael.png)
 
 ## Soal 4
-> _(Tempel teks soal lengkap di sini)_
+Haus kabar dari dunia luar: Maya melapor bahwa semua sistem butuh update dari luar, padahal pintu keluarnya hanya Gendo. IP dari NAT1 juga bisa berganti kapan saja. Beri seluruh jaringan akses internet lewat Gendo. Konfigurasinya tidak boleh perlu diubah saat IP NAT1 berganti. Hanya traffic dari prefix internal yang keluar lewat NAT1 yang boleh diterjemahkan alamatnya, sedangkan traffic antar-LAN harus tetap membawa alamat asli pengirimnya. Node yang nanti memasang paket juga harus bisa me-resolve nama domain. Selesaikan sebelum node lain memasang paket. Buktikan ping 8.8.8.8 dan ping deb.debian.org dari Armisael dan Lilith berhasil, dan tunjukkan counter rule NAT.
 
 ### Ringkasan
 *Gendou menerjemahkan alamat sumber lalu lintas internal yang keluar lewat NAT1 dengan `MASQUERADE` (`-s 10.84.0.0/16 ! -d 10.84.0.0/16 -o eth0`), sehingga tidak perlu diubah saat IP NAT1 berganti. Semua node diberi `nameserver 8.8.8.8` dan `8.8.4.4` agar bisa me-resolve nama domain. Armisael dan Lilith berhasil ping 8.8.8.8 dan `deb.debian.org`, dan counter rule NAT di Gendou naik (19 paket).*
@@ -337,10 +337,8 @@ Lilith: ping 8.8.8.8 dan `deb.debian.org` berhasil.
 
 </details>
 
----
-
 ## Soal 5
-> _(Tempel teks soal lengkap di sini)_
+Pintu depan dikunci rapat: Kaji memperingatkan Kaworu bahwa SEELE cukup mengetuk pintu depan. Gendo mengunci NAT1: boleh keluar, tidak boleh dimasuki. Di Gendo, ubah policy INPUT dan FORWARD menjadi DROP. Lalu izinkan empat hal: (a) balasan koneksi yang sudah ada, (b) traffic dari jaringan internal ke internet, (c) traffic antar-LAN, dan (d) traffic dari jaringan internal ke Gendo sendiri. Loopback dan DHCP dari NAT1 juga harus tetap jalan. Koneksi baru dari sisi NAT1 tidak boleh masuk. Soal 2 sampai 4 harus tetap jalan, dan semuanya ditulis di gendo.sh. Tunjukkan iptables -S di Gendo, dan buktikan ping 8.8.8.8 dari Armisael masih berhasil.
 
 ### Ringkasan
 *Policy `INPUT` dan `FORWARD` di Gendou diubah menjadi `DROP`, dengan pengecualian: (a) balasan koneksi yang sudah ada (`ESTABLISHED,RELATED`), (b) internal ke internet, (c) antar-LAN, dan (d) internal ke Gendou sendiri, ditambah loopback dan DHCP dari NAT1. Koneksi baru dari sisi NAT1 tidak cocok dengan aturan mana pun sehingga jatuh ke `DROP`. Ping 8.8.8.8 dari Armisael tetap berhasil.*
