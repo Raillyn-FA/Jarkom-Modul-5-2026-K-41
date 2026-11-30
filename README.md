@@ -217,7 +217,210 @@ sh /root/soal3_armisael.sh cek
 Hasil: Armisael (`10.84.4.83`, gateway `10.84.4.81`) berhasil ping ke Lilith `10.84.4.74`, Sachiel `10.84.3.130`, dan Comm-Net `10.84.2.2` dengan 0% packet loss.
  
 ![Armisael](assets/Soal3/Armisael.png)
- 
+
+## Soal 4
+> _(Tempel teks soal lengkap di sini)_
+
+### Ringkasan
+*Gendou menerjemahkan alamat sumber lalu lintas internal yang keluar lewat NAT1 dengan `MASQUERADE` (`-s 10.84.0.0/16 ! -d 10.84.0.0/16 -o eth0`), sehingga tidak perlu diubah saat IP NAT1 berganti. Semua node diberi `nameserver 8.8.8.8` dan `8.8.4.4` agar bisa me-resolve nama domain. Armisael dan Lilith berhasil ping 8.8.8.8 dan `deb.debian.org`, dan counter rule NAT di Gendou naik (19 paket).*
+
+### Langkah Pengerjaan
+1. Memastikan Gendou sudah punya alamat dan default route dari DHCP NAT1 (`ip -br a show eth0`) dan bisa ping 8.8.8.8, karena instalasi paket di Gendou masih memakai jalur ini.
+2. Menjalankan `soal4_gendou.sh` di Gendou: memasang `iptables` bila belum ada, memasang aturan `MASQUERADE` di `nat POSTROUTING` (dicek `-C` dulu), dan membiarkan DNS dari DHCP bila sudah ada.
+3. Menjalankan `soal4_<nama>.sh` di tiap router lain (mengisi `/etc/resolv.conf`), dan `soal4_dns.sh` di node non-router.
+4. Menguji dari Armisael dan Lilith (IP sementara dari soal 3): ping 8.8.8.8 dan `deb.debian.org`, lalu memeriksa counter di Gendou.
+
+### Command
+**Gendou** — `scripts/soal4/soal4_gendo.sh`
+
+```
+#!/bin/sh
+# /root/soal4_gendo.sh  --  SOAL 4: NAT keluar lewat NAT1 (MASQUERADE) + DNS  (Router Gendou)
+[ "$(id -u)" = 0 ] || { echo "Harus root"; exit 1; }
+WAN=eth0               # interface ke NAT1 (IP-nya dari DHCP, bisa berganti)
+INT=10.84.0.0/16       # prefix internal kelompok
+
+if [ "$1" = cek ]; then
+  iptables -t nat -S POSTROUTING
+  iptables -t nat -L POSTROUTING -n -v
+  ip route show default
+  cat /etc/resolv.conf
+  exit 0
+fi
+
+# Gendou sudah punya internet lewat DHCP NAT1, jadi boleh memasang iptables sendiri
+if ! command -v iptables >/dev/null 2>&1; then
+  (apt-get update -qq && apt-get install -y -qq iptables) >/dev/null 2>&1 || apk add -q iptables >/dev/null 2>&1
+fi
+command -v iptables >/dev/null 2>&1 || { echo "iptables gagal dipasang"; exit 1; }
+# beberapa container gagal memakai backend nft; pindah ke legacy bila perlu
+iptables -t nat -S >/dev/null 2>&1 || update-alternatives --set iptables /usr/sbin/iptables-legacy >/dev/null 2>&1
+
+# MASQUERADE (bukan SNAT --to-source): tidak perlu diubah saat IP NAT1 berganti.
+# Hanya sumber internal yang keluar lewat NAT1 yang diterjemahkan; antar-LAN tidak tersentuh.
+iptables -t nat -C POSTROUTING -s $INT ! -d $INT -o $WAN -j MASQUERADE 2>/dev/null || \
+  iptables -t nat -A POSTROUTING -s $INT ! -d $INT -o $WAN -j MASQUERADE
+iptables -t nat -L POSTROUTING -n -v
+
+# DNS: biarkan yang dari DHCP bila sudah ada
+grep -q '^nameserver' /etc/resolv.conf 2>/dev/null || printf 'nameserver 8.8.8.8\nnameserver 8.8.4.4\n' > /etc/resolv.conf
+cat /etc/resolv.conf
+```
+
+**Router lain** (contoh Fuyutsuki) — `scripts/soal4/soal4_fuyutsuki.sh`; node non-router memakai `scripts/soal4/soal4_dns.sh` yang isinya sama.
+
+```
+#!/bin/sh
+# /root/soal4_fuyutsuki.sh  --  SOAL 4: DNS agar node bisa me-resolve nama domain (Router Fuyutsuki)
+[ "$(id -u)" = 0 ] || { echo "Harus root"; exit 1; }
+
+if [ "$1" = cek ]; then cat /etc/resolv.conf; exit 0; fi
+
+printf 'nameserver 8.8.8.8\nnameserver 8.8.4.4\n' > /etc/resolv.conf
+cat /etc/resolv.conf
+```
+
+- `-t nat -A POSTROUTING`: alamat sumber diganti di akhir perjalanan paket, setelah rute dan interface keluar diketahui.
+- `-s 10.84.0.0/16 ! -d 10.84.0.0/16`: hanya lalu lintas internal ke tujuan luar yang diterjemahkan; lalu lintas antar-LAN tetap membawa alamat asli pengirimnya.
+- `-o eth0`: hanya yang keluar lewat sisi NAT1.
+- `MASQUERADE` (bukan `SNAT --to-source`): memakai alamat `eth0` yang sedang aktif, jadi konfigurasi tidak perlu diubah saat IP NAT1 berganti.
+- `iptables -t nat -C ... || -A ...`: aturan hanya ditambah bila belum ada.
+
+**Verifikasi**
+
+```
+# Armisael dan Lilith
+ping -c 3 8.8.8.8
+ping -c 3 deb.debian.org
+
+# Gendou
+sh /root/soal4_gendou.sh cek
+```
+
+Hasil: ping 8.8.8.8 dan `deb.debian.org` dari Armisael dan Lilith berhasil (0% packet loss). Aturan `MASQUERADE` di Gendou menunjukkan **19 paket / 1384 byte**. Counter di tabel `nat` hanya menghitung paket pertama tiap koneksi baru, sehingga angkanya kecil. Alamat `eth0` Gendou sempat berganti dari `192.168.122.17` ke `192.168.122.16` dan NAT tetap bekerja tanpa mengubah konfigurasi, sesuai syarat soal.
+
+![Gendou](assets/Soal4/Gendou.png)
+
+Menjalankan `soal4_gendou.sh` di Gendou: aturan `MASQUERADE` terpasang dan DNS terisi.
+
+![Hasil Gendou](assets/Soal4/Hasil_Gendou.png)
+
+Mode `cek` di Gendou: counter `MASQUERADE` 19 paket / 1384 byte, default route, dan DNS dari DHCP NAT1.
+
+![Hasil Armisael](assets/Soal4/Hasil%20Armisael.png)
+
+Armisael: ping 8.8.8.8 dan `deb.debian.org` berhasil.
+
+![Hasil Lilith](assets/Soal4/Hasil_Lilith.png)
+
+Lilith: ping 8.8.8.8 dan `deb.debian.org` berhasil.
+
+<details>
+<summary>Konfigurasi DNS di router lain</summary>
+
+![Asuka](assets/Soal4/Asuka.png)
+![Fuyutsuki](assets/Soal4/Fuyutsuki.png)
+![Hikari](assets/Soal4/Hikari.png)
+![Kaji](assets/Soal4/Kaji.png)
+![Kaworu](assets/Soal4/Kaworu.png)
+![Kensuke](assets/Soal4/Kensuke.png)
+![Makoto](assets/Soal4/Makoto.png)
+![Mari](assets/Soal4/Mari.png)
+![Maya](assets/Soal4/Maya.png)
+![Misato](assets/Soal4/Misato.png)
+![Rei](assets/Soal4/Rei.png)
+![Ritsuko](assets/Soal4/Ritsuko.png)
+![Shigeru](assets/Soal4/Shigeru.png)
+![Shinji](assets/Soal4/Shinji.png)
+![Toji](assets/Soal4/Toji.png)
+![Yui](assets/Soal4/Yui.png)
+
+</details>
+
+---
+
+## Soal 5
+> _(Tempel teks soal lengkap di sini)_
+
+### Ringkasan
+*Policy `INPUT` dan `FORWARD` di Gendou diubah menjadi `DROP`, dengan pengecualian: (a) balasan koneksi yang sudah ada (`ESTABLISHED,RELATED`), (b) internal ke internet, (c) antar-LAN, dan (d) internal ke Gendou sendiri, ditambah loopback dan DHCP dari NAT1. Koneksi baru dari sisi NAT1 tidak cocok dengan aturan mana pun sehingga jatuh ke `DROP`. Ping 8.8.8.8 dari Armisael tetap berhasil.*
+
+### Langkah Pengerjaan
+1. Mengosongkan hanya chain `INPUT` dan `FORWARD` di tabel `filter` (tabel `nat` dari soal 4 tidak disentuh).
+2. Memasang aturan `INPUT`: loopback, `ESTABLISHED,RELATED`, DHCP (`udp sport 67 dport 68` dari `eth0`), dan sumber internal yang bukan dari `eth0`.
+3. Memasang aturan `FORWARD`: `ESTABLISHED,RELATED`, internal ke `eth0`, dan antar-LAN (bukan dari dan ke `eth0`).
+4. Mengubah policy `INPUT` dan `FORWARD` menjadi `DROP` terakhir, setelah semua pengecualian terpasang.
+5. Memeriksa `iptables -S` dan menguji ping 8.8.8.8 dari Armisael.
+
+### Command
+**Gendou** — `scripts/soal5/gendou.sh`
+
+```
+#!/bin/sh
+# /root/soal5_gendou.sh  --  SOAL 5: kunci NAT1 (policy DROP + pengecualian)  (Router Gendou)
+[ "$(id -u)" = 0 ] || { echo "Harus root"; exit 1; }
+WAN=eth0               # sisi NAT1
+INT=10.84.0.0/16       # prefix internal kelompok
+
+if [ "$1" = cek ]; then
+  iptables -S
+  iptables -L INPUT -n -v
+  iptables -L FORWARD -n -v
+  exit 0
+fi
+
+command -v iptables >/dev/null 2>&1 || { echo "iptables belum terpasang (jalankan soal 4)"; exit 1; }
+
+# Kosongkan hanya chain INPUT dan FORWARD (tabel nat milik soal 4 tidak disentuh)
+iptables -F INPUT
+iptables -F FORWARD
+
+# ---- INPUT (paket yang ditujukan ke Gendou sendiri)
+iptables -A INPUT -i lo -j ACCEPT                                              # loopback
+iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT         # (a) balasan koneksi yang sudah ada
+iptables -A INPUT -i $WAN -p udp --sport 67 --dport 68 -j ACCEPT               # DHCP dari NAT1
+iptables -A INPUT ! -i $WAN -s $INT -j ACCEPT                                  # (d) internal -> Gendou
+
+# ---- FORWARD (paket yang hanya lewat)
+iptables -A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT       # (a) balasan koneksi yang sudah ada
+iptables -A FORWARD ! -i $WAN -s $INT -o $WAN -j ACCEPT                        # (b) internal -> internet
+iptables -A FORWARD ! -i $WAN ! -o $WAN -s $INT -d $INT -j ACCEPT              # (c) antar-LAN
+
+# Policy dipasang terakhir, setelah semua pengecualian siap
+iptables -P INPUT DROP
+iptables -P FORWARD DROP
+
+iptables -S
+```
+
+- `! -i $WAN -s $INT`: sumber internal harus datang dari interface internal, sehingga paket dari NAT1 yang memalsukan alamat internal tetap ditolak.
+- Aturan DHCP tetap ada supaya lease dari NAT1 bisa diperbarui.
+- Policy `DROP` dipasang terakhir agar tidak terkunci di tengah konfigurasi.
+
+**Verifikasi**
+
+```
+# Gendou
+iptables -S
+
+# Armisael
+ping -c 3 8.8.8.8
+```
+
+Hasil: `-P INPUT DROP` dan `-P FORWARD DROP` aktif dan hanya ada aturan pengecualian di atas, tanpa aturan yang menerima koneksi baru dari `eth0`. Menjalankan ulang script tidak mengubah `iptables -S`. Ping 8.8.8.8 dari Armisael berhasil, dan aturan `MASQUERADE` soal 4 masih ada.
+
+![Gendou](assets/Soal5/Gendou.png)
+
+Menjalankan `soal5_gendou.sh`; `iptables -S` menampilkan policy `DROP` dan aturan pengecualian.
+
+![Hasil Gendou](assets/Soal5/Hasil_Gendou.png)
+
+`iptables -S` sebelum dan sesudah script dijalankan ulang tetap sama, dan aturan `MASQUERADE` soal 4 masih ada di `nat POSTROUTING`.
+
+![Hasil Armisael](assets/Soal5/Hasil_Armisael.png)
+
+Ping 8.8.8.8 dan `deb.debian.org` dari Armisael tetap berhasil setelah policy `DROP` aktif.
+
  ## Soal 6
 Jaringan sudah hidup, tetapi para pilot dan staf tidak tahu alamat mereka sendiri; Unit-01 bahkan tidak tahu gateway-nya. Beri IP statis dan gateway ke semua node non-router sesuai aturan alamat di glosarium, dan simpan agar bertahan setelah restart. Tunjukkan `ip -br` dan ping ke gateway di Unit-01.
 
@@ -310,6 +513,97 @@ ping -c 3 10.84.4.65
 Hasil: setelah restart, `eth0` Unit-01 kembali ber-IP `10.84.4.66/29` tanpa menjalankan script, dan ping ke gateway Misato `10.84.4.65` berhasil.
  
 ![Unit-01](assets/Soal6/Unit-01.png)
+
+## Soal 7
+Membangunkan MAGI: Casper, Balthasar, dan Melchior di Switch-Terminal menunggu diaktifkan. Ritsuko ingin ketiganya melayani dulu, urusan keamanan dibahas nanti. Pasang iptables dan netcat-traditional lewat /root/<nama>.sh, lalu nyalakan listener sesuai port di glosarium. Dari Lilith, kirim pesan ke ketiganya dan ke port 5001 Balthasar. Tampilkan pesan yang diterima di tiap node.
+
+### Ringkasan
+*Ketiga node MAGI memasang `iptables` dan `netcat-traditional` lewat script di `/root`, lalu menyalakan listener TCP: Casper 5000, Balthasar 5000 dan 5001, Melchior 5000. Lilith mengirim pesan ke keempat port itu, dan pesan muncul di log tiap node.*
+
+### Langkah Pengerjaan
+1. Memastikan tiap node MAGI punya IP dan gateway (soal 6), serta DNS (`soal4_dns.sh`), supaya bisa memasang paket lewat Gendou.
+2. Menjalankan `soal7_<nama>.sh`: memasang `iptables` dan `netcat-traditional`, memilih `nc.traditional`, lalu menyalakan listener tiap port dalam loop (`nc -l -p`) yang menyimpan pesan di `/root/received_<port>.log`.
+3. Memeriksa `readlink -f $(command -v nc)` di tiap node (`/usr/bin/nc.traditional`).
+4. Dari Lilith mengirim pesan dengan `nc` ke Casper, Balthasar (5000 dan 5001), dan Melchior, lalu menampilkan lognya dengan mode `cek`.
+
+### Command
+**Magi-Casper** — `scripts/soal7/magicasper/soal7_magicasper.sh` (Balthasar dan Melchior identik; yang berbeda hanya `PORTS` dan alamat)
+
+```
+#!/bin/sh
+# /root/soal7_magicasper.sh  --  SOAL 7: pasang iptables + netcat-traditional, nyalakan listener  (Magi-Casper, 10.84.4.58)
+[ "$(id -u)" = 0 ] || { echo "Harus root"; exit 1; }
+PORTS="5000"          # port TCP listener sesuai glosarium soal
+
+if [ "$1" = cek ]; then
+  hostname; ip -br a
+  echo "== listener"; ss -ltn 2>/dev/null | grep -E ":($(echo $PORTS | tr ' ' '|')) "
+  for p in $PORTS; do echo "== pesan yang diterima di port $p"; cat /root/received_$p.log 2>/dev/null; done
+  exit 0
+fi
+
+# 1) paket (butuh internet lewat Gendou dan DNS dari soal4_dns.sh)
+if ! command -v apt-get >/dev/null 2>&1; then echo "apt-get tidak ada di node ini"; exit 1; fi
+if ! command -v iptables >/dev/null 2>&1 || ! dpkg -s netcat-traditional >/dev/null 2>&1; then
+  apt-get update -qq; apt-get install -y -qq iptables netcat-traditional || { echo "Instal paket gagal (cek DNS dan internet)"; exit 1; }
+fi
+# pastikan 'nc' memakai versi traditional
+update-alternatives --set nc /bin/nc.traditional >/dev/null 2>&1
+
+# 2) listener: tiap port diulang agar tetap menerima setelah satu koneksi selesai
+for p in $PORTS; do
+  if ss -ltn 2>/dev/null | grep -q ":$p "; then echo "listener $p sudah jalan"; continue; fi
+  nohup sh -c "while true; do nc -l -p $p >> /root/received_$p.log 2>&1; done" >/dev/null 2>&1 &
+  echo "listener TCP $p dinyalakan"
+done
+sleep 1
+ss -ltn 2>/dev/null | grep -E ":($(echo $PORTS | tr ' ' '|')) "
+```
+
+Pembungkus tiap node (`scripts/soal7/<nama>/<nama>.sh`) menjalankan `soal6_<nama>.sh`, DNS, lalu script soal 7.
+
+- `apt-get update -qq; apt-get install ...`: dipisah dengan `;` supaya kegagalan update salah satu repositori (misalnya peringatan tanda tangan karena selisih jam) tidak menghentikan instalasi.
+- `update-alternatives --set nc /bin/nc.traditional`: sintaks `-l -p` yang dipakai listener berlaku untuk versi traditional.
+- Loop `while true; do nc -l -p ...; done`: listener tetap menerima setelah satu koneksi selesai.
+
+**Verifikasi**
+
+```
+# Lilith
+echo "Halo Casper dari Lilith"          | nc -w 2 10.84.4.58 5000
+echo "Halo Balthasar 5000 dari Lilith"  | nc -w 2 10.84.4.59 5000
+echo "Halo Balthasar 5001 dari Lilith"  | nc -w 2 10.84.4.59 5001
+echo "Halo Melchior dari Lilith"        | nc -w 2 10.84.4.60 5000
+
+# Tiap node MAGI
+sh /root/soal7_<nama>.sh cek
+```
+
+Hasil: Casper dan Melchior masing-masing menerima satu pesan di port 5000, dan Balthasar menerima satu pesan di port 5000 dan satu di port 5001.
+
+![Magi-Casper](assets/Soal7/Magicasper.png)
+
+Casper: paket terpasang dan listener 5000 menyala.
+
+![Magi-Balthasar](assets/Soal7/Magibalthasar.png)
+
+Balthasar: listener 5000 dan 5001 menyala.
+
+![Magi-Melchior](assets/Soal7/Magimelchior.png)
+
+Melchior: paket terpasang dan listener 5000 menyala.
+
+![Lilith ke Casper](assets/Soal7/Lilith_Magicasper.png)
+
+Lilith mengirim pesan ke Casper; pesan tampil di `received_5000.log` Casper.
+
+![Lilith ke Balthasar](assets/Soal7/Lilith_Magibalthasar.sh.png)
+
+Lilith mengirim pesan ke port 5000 dan 5001 Balthasar.
+
+![Lilith ke Melchior](assets/Soal7/Lilith_Magimelchior.png)
+
+Lilith mengirim pesan ke Melchior; pesan tampil di `received_5000.log`.
  
  ## Soal 8
 Pen-Pen dan Tokyo3-Core sudah ditandai sebagai calon sasaran pertama SEELE. Sebelum dilindungi, keduanya harus melayani dulu agar kondisi normalnya diketahui: koneksi ke port 80 dijawab `Welcome to {hostname}`, dan koneksi ke port 8080 di Tokyo3-Core dijawab `syifa imutz`. Tunjukkan `nc` dari Lilith ke ketiga port itu, dan tunjukkan bahwa port yang tidak dilayani, misalnya 22, langsung gagal dan tidak menggantung.
@@ -561,6 +855,274 @@ Counter `MASQUERADE` di Gendou bertambah setelah ping dari Unit-01.
  
 Unit-01 kembali berhasil ping 8.8.8.8.
 
+## Soal 11
+Casper harus jadi hantu: Casper adalah MAGI paling rahasia. Kalau SEELE tahu ia masih hidup, mereka tahu ke mana harus menyerang. Tidak ada perangkat lain yang boleh mem-ping Casper, termasuk yang satu switch. Casper sendiri tetap boleh mem-ping siapa saja. Layanan TCP 5000 Casper tetap hidup. Buktikan ping ke Casper dari Balthasar dan Lilith gagal, sedangkan ping dari Casper ke keduanya berhasil.
+
+### Ringkasan
+*Casper memasang satu aturan `INPUT` yang membuang (`DROP`) setiap `echo-request`, dari siapa pun termasuk Balthasar yang satu switch. Ping ke Casper dari Balthasar dan Lilith gagal (100% loss), sedangkan ping dari Casper ke keduanya berhasil dan TCP 5000 tetap hidup. Counter `DROP` menunjukkan 6 paket.*
+
+### Langkah Pengerjaan
+1. Memasang `iptables -I INPUT 1 -p icmp --icmp-type echo-request -j DROP` di Casper (dicek `-C` dulu supaya tidak dobel).
+2. Menguji dari Balthasar dan Lilith: ping ke Casper.
+3. Menguji dari Casper: ping ke Balthasar dan Lilith.
+4. Memeriksa counter aturan dengan mode `cek`, lalu membuktikan TCP 5000 masih hidup dengan mengirim pesan `nc` dari Lilith.
+
+### Command
+**Magi-Casper** — `scripts/soal11/magicasper.sh`
+
+```
+#!/bin/sh
+# /root/soal11_magicasper.sh  --  SOAL 11: Casper menjadi "hantu" (tidak boleh di-ping siapa pun)
+[ "$(id -u)" = 0 ] || { echo "Harus root"; exit 1; }
+
+if [ "$1" = cek ]; then
+  hostname
+  iptables -S INPUT
+  iptables -L INPUT -n -v
+  exit 0
+fi
+
+command -v iptables >/dev/null 2>&1 || { echo "iptables belum terpasang (jalankan soal 7)"; exit 1; }
+
+# Buang (DROP) setiap echo-request yang masuk, dari siapa pun, termasuk satu switch.
+# DROP, bukan REJECT: REJECT membalas dengan pesan error sehingga keberadaan Casper ketahuan.
+# Hanya echo-request: echo-reply untuk ping yang dikirim Casper sendiri tetap diterima,
+# dan TCP 5000 tidak tersentuh. Disisipkan di posisi 1 supaya selalu dievaluasi paling awal.
+iptables -C INPUT -p icmp --icmp-type echo-request -j DROP 2>/dev/null || \
+  iptables -I INPUT 1 -p icmp --icmp-type echo-request -j DROP
+
+iptables -S INPUT
+```
+
+- `DROP`, bukan `REJECT`: `REJECT` membalas dengan pesan penolakan sehingga keberadaan Casper ketahuan; `DROP` hanya membuat ping timeout.
+- Hanya `echo-request`: `echo-reply` untuk ping yang dikirim Casper sendiri tetap diterima, jadi Casper masih bisa mem-ping siapa saja.
+- Dipasang di Casper sendiri (bukan di router), karena ping dari tetangga satu switch tidak melewati router.
+- `-I INPUT 1`: aturan selalu diperiksa lebih dulu.
+
+**Verifikasi**
+
+```
+# Balthasar dan Lilith
+ping -c 3 -W 1 10.84.4.58
+
+# Casper
+ping -c 3 10.84.4.59
+ping -c 3 10.84.4.74
+sh /root/soal11_magicasper.sh cek
+```
+
+Hasil: ping dari Balthasar dan Lilith ke Casper 100% packet loss; ping dari Casper ke Balthasar dan Lilith berhasil (TTL 64 untuk satu switch dan TTL 62 untuk Lilith). Aturan `DROP icmptype 8` menunjukkan 6 paket / 504 byte, yaitu tiga ping dari masing-masing node.
+
+![Casper](assets/Soal11/Magicasper-1.png)
+
+Memasang aturan di Casper dan menguji ping dari Casper ke Balthasar dan Lilith.
+
+![Counter Casper](assets/Soal11/Magicasper-2.png)
+
+Mode `cek` di Casper: counter `DROP` untuk `echo-request`.
+
+![Balthasar](assets/Soal11/magibalthasar.png)
+
+Ping Balthasar ke Casper gagal (100% packet loss).
+
+![Lilith](assets/Soal11/Lilith.png)
+
+Ping Lilith ke Casper gagal (100% packet loss).
+
+---
+
+## Soal 12
+Teknisi yang kelewat semangat: seorang teknisi menjalankan script hardening di Casper lalu pulang tanpa mengecek. Paginya Casper tidak bisa ping 8.8.8.8 dan tidak bisa apt-get update. Unit-00 juga tidak bisa menyambung ke TCP 5000 Casper. Ping ke Casper tetap ditolak, dan itu memang benar. Jalankan break_fw.sh di Magi-Casper, lalu perbaiki tanpa membatalkan tujuan hardening. Casper tetap menolak semua lalu lintas masuk yang tidak diizinkan, dan policy INPUT tetap DROP. Buktikan nc dari Unit-00 ke Casper port 5000 berhasil dan apt-get update di Casper berhasil.
+
+### Ringkasan
+*`break_fw.sh` di Casper menyisakan empat penyebab: `-P INPUT DROP` tanpa aturan `ESTABLISHED,RELATED`, semua ICMP masuk di-`DROP`, `OUTPUT` UDP 53 di-`DROP`, dan tidak ada aturan yang mengizinkan TCP 5000. Perbaikannya membangun ulang `INPUT` dan `OUTPUT` dengan policy `INPUT` tetap `DROP`, dan memasang kembali aturan ping dari soal 11. Casper kembali bisa ping 8.8.8.8 dan `apt-get update`, Unit-00 tersambung ke TCP 5000, dan Casper tetap menolak ping.*
+
+### Langkah Pengerjaan
+1. Mengambil kondisi normal: `iptables-save > /root/sebelum_soal12.rules`, ping 8.8.8.8, `apt-get update`, dan `nc` dari Unit-00 ke Casper port 5000.
+2. Menjalankan `break_fw.sh` di Casper tanpa membaca isinya, lalu `iptables-save > /root/sesudah_rusak.rules` dan `iptables -S`.
+3. Mengonfirmasi gejala: Casper tidak bisa ping 8.8.8.8 maupun Balthasar, `apt-get update` gagal (`Temporary failure resolving`), `nc` dari Unit-00 `exit=1`, dan ping ke Casper tetap ditolak.
+4. Mencari penyebab dari `iptables -S`, lalu menulis `soal12_magicasper.sh` yang membangun ulang aturan.
+5. Menjalankan perbaikan dan menguji ulang semua gejala.
+
+### Penyebab dan gejala
+| # | Penyebab di Casper | Gejala |
+|---|---|---|
+| 1 | `-A INPUT -p icmp -j DROP` membuang semua ICMP masuk, termasuk `echo-reply` | Ping keluar Casper gagal karena balasannya dibuang |
+| 2 | `-A OUTPUT -p udp --dport 53 -j DROP` | `apt-get update` gagal karena nama domain tidak bisa di-resolve |
+| 3 | `-P INPUT DROP` tanpa aturan `ESTABLISHED,RELATED` | Semua balasan untuk koneksi yang dimulai Casper dibuang |
+| 4 | Tidak ada aturan yang mengizinkan TCP 5000 | `nc` dari Unit-00 gagal (`exit=1`), padahal listener masih hidup |
+
+### Command
+**Magi-Casper** — `scripts/soal12/magicasper.sh`
+
+```
+#!/bin/sh
+# /root/soal12_magicasper.sh  --  SOAL 12: perbaikan hardening Casper (kumulatif, memuat juga soal 11)
+[ "$(id -u)" = 0 ] || { echo "Harus root"; exit 1; }
+
+if [ "$1" = cek ]; then
+  hostname
+  iptables -S
+  iptables -L INPUT -n -v
+  iptables -L OUTPUT -n -v
+  exit 0
+fi
+
+command -v iptables >/dev/null 2>&1 || { echo "iptables belum terpasang (jalankan soal 7)"; exit 1; }
+
+# Bangun ulang INPUT dan OUTPUT dari nol. Policy sementara ACCEPT agar tidak terkunci saat chain dikosongkan.
+iptables -P INPUT ACCEPT
+iptables -F INPUT
+iptables -F OUTPUT
+
+iptables -A INPUT -i lo -j ACCEPT                                          # loopback
+iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT     # balasan untuk koneksi/ping/DNS yang Casper mulai sendiri
+iptables -A INPUT -p icmp --icmp-type echo-request -j DROP                 # soal 11: tidak ada yang boleh mem-ping Casper
+iptables -A INPUT -p tcp --dport 5000 -j ACCEPT                            # layanan TCP 5000 tetap hidup
+
+iptables -P INPUT DROP                                                     # tujuan hardening: semua masuk yang tidak diizinkan ditolak
+iptables -P OUTPUT ACCEPT                                                  # Casper bebas keluar (DNS, apt, ping)
+
+iptables -S
+```
+
+- `ESTABLISHED,RELATED` memulihkan balasan ping, DNS, dan TCP (penyebab 1 sampai 3).
+- Aturan ICMP diganti dengan `echo-request` saja, sehingga Casper tetap menolak ping (soal 11) tetapi bisa menerima balasan.
+- `OUTPUT` dikosongkan dari aturan DNS (penyebab 2) dengan policy `ACCEPT`.
+- TCP 5000 diizinkan (penyebab 4) dan policy `INPUT` tetap `DROP`, sesuai tujuan hardening.
+
+**Verifikasi**
+
+```
+# Casper
+sh /root/soal12_magicasper.sh
+iptables -S
+ping -c 2 8.8.8.8
+apt-get update 2>&1 | tail -3
+ping -c 2 10.84.4.59
+
+# Unit-00
+nc -w 2 10.84.4.58 5000 < /dev/null; echo "exit=$?"
+
+# Balthasar dan Lilith
+ping -c 3 -W 1 10.84.4.58
+```
+
+Hasil: `iptables -S` menampilkan `-P INPUT DROP` dengan aturan loopback, `ESTABLISHED,RELATED`, `icmp-type 8 DROP`, dan `tcp dport 5000 ACCEPT`. Casper berhasil ping 8.8.8.8 dan Balthasar, `apt-get update` berhasil (semua `Hit`), `nc` dari Unit-00 `exit=0`, dan ping dari Balthasar dan Lilith ke Casper tetap 100% loss.
+
+![break_fw.sh](assets/Soal12/Magicasper-1.png)
+
+`break_fw.sh` dijalankan di Casper (`Script sudah dirusak`).
+
+![Perbaikan Casper](assets/Soal12/Magicasper-2.png)
+
+Setelah `soal12_magicasper.sh`: aturan baru, ping 8.8.8.8, `apt-get update`, dan ping ke Balthasar berhasil.
+
+![Unit-00](assets/Soal12/Unit00.png)
+
+`nc` dari Unit-00 ke Casper port 5000 berhasil (`exit=0`).
+
+![Balthasar](assets/Soal12/Magibalthasar.png)
+
+Ping dari Balthasar ke Casper tetap gagal.
+
+![Lilith](assets/Soal12/Lilith.png)
+
+Ping dari Lilith ke Casper tetap gagal.
+
+---
+
+## Soal 13
+Brankas Balthasar: Balthasar menyimpan seluruh data Geofront, tapi terlalu banyak yang bisa mengetuk pintunya, termasuk tetangga satu switch. Hanya Casper dan semua Pilot yang boleh menyambung ke TCP 5000 dan 5001. Node lain, termasuk yang satu switch, harus langsung ditolak di kedua port itu, bukan dibiarkan menggantung sampai timeout. Lalu lintas lain tidak boleh terganggu. Balthasar tetap harus bisa ping 8.8.8.8 dan menerima balasannya. Buktikan nc ke port 5000 dan 5001: Unit-01 berhasil, Lilith dan Melchior ditolak seketika.
+
+### Ringkasan
+*Balthasar memakai chain `BRANKAS` yang hanya dipanggil untuk TCP 5000 dan 5001: lima `ACCEPT` untuk Casper dan semua Pilot (Unit-01, Unit-02, Unit-00, Sachiel), lalu `REJECT --reject-with tcp-reset` untuk sisanya. Unit-01 tersambung, sedangkan Lilith dan Melchior ditolak seketika (`exit=1`, di bawah 0,01 detik). Policy `INPUT` tetap `ACCEPT`, sehingga ping Balthasar ke 8.8.8.8 tidak terganggu.*
+
+### Langkah Pengerjaan
+1. Membuat chain `BRANKAS` berisi `ACCEPT` untuk `10.84.4.58`, `10.84.4.66`, `10.84.4.67`, `10.84.4.68`, dan `10.84.3.130`, lalu `REJECT` dengan `tcp-reset` sebagai aturan terakhir.
+2. Memasang lompatan dari `INPUT` hanya untuk TCP port 5000 dan 5001 (`-m multiport`), dengan menghapus lompatan lama lebih dulu supaya tidak dobel.
+3. Menguji `nc` ke port 5000 dan 5001 dari Unit-01, Lilith, dan Melchior dengan `time`.
+4. Memeriksa counter `BRANKAS` dan ping 8.8.8.8 dari Balthasar.
+
+### Command
+**Magi-Balthasar** — `scripts/soal13/magibalthasar.sh`
+
+```
+#!/bin/sh
+# /root/soal13_magibalthasar.sh  --  SOAL 13: brankas Balthasar (TCP 5000 dan 5001 hanya untuk Casper dan Pilot)
+[ "$(id -u)" = 0 ] || { echo "Harus root"; exit 1; }
+
+PORTS="5000,5001"
+# Casper, lalu semua Pilot: Unit-01, Unit-02, Unit-00, Sachiel
+ALLOWED="10.84.4.58 10.84.4.66 10.84.4.67 10.84.4.68 10.84.3.130"
+
+if [ "$1" = cek ]; then
+  hostname
+  iptables -S INPUT
+  iptables -L BRANKAS -n -v
+  exit 0
+fi
+
+command -v iptables >/dev/null 2>&1 || { echo "iptables belum terpasang (jalankan soal 7)"; exit 1; }
+
+# Chain sendiri supaya aturan rapi, counter terlihat, dan skrip aman dijalankan ulang.
+iptables -N BRANKAS 2>/dev/null
+iptables -F BRANKAS
+for src in $ALLOWED; do
+  iptables -A BRANKAS -s $src -j ACCEPT
+done
+# Sisanya (termasuk Melchior yang satu switch) ditolak seketika dengan TCP RST, bukan DROP:
+# DROP membuat klien menunggu sampai timeout, REJECT membuatnya gagal langsung.
+iptables -A BRANKAS -p tcp -j REJECT --reject-with tcp-reset   # -p tcp wajib untuk tcp-reset
+
+# Hanya TCP 5000 dan 5001 yang dilewatkan ke chain ini; lalu lintas lain dan policy INPUT tidak disentuh.
+# Hapus dulu semua lompatan lama (mencegah aturan dobel kalau skrip diulang), lalu pasang satu.
+while iptables -D INPUT -p tcp -m multiport --dports $PORTS -j BRANKAS 2>/dev/null; do :; done
+iptables -I INPUT 1 -p tcp -m multiport --dports $PORTS -j BRANKAS
+
+iptables -S INPUT
+iptables -S BRANKAS
+```
+
+- `REJECT --reject-with tcp-reset`: klien langsung gagal (`Connection refused`). `DROP` akan membuat klien menunggu sampai timeout, dan itu dilarang soal.
+- `-p tcp` pada aturan `REJECT` wajib; tanpanya `iptables` menolak aturannya (`RULE_APPEND failed`) dan chain hanya berisi `ACCEPT`, sehingga semua node lolos.
+- Policy `INPUT` tidak diubah, jadi lalu lintas selain TCP 5000 dan 5001 tidak terganggu.
+- Chain `BRANKAS` dibuat sendiri supaya counter tiap sumber terlihat dan script aman dijalankan ulang.
+
+**Verifikasi**
+
+```
+# Unit-01
+nc -w 2 10.84.4.59 5000 < /dev/null; echo "exit=$?"
+nc -w 2 10.84.4.59 5001 < /dev/null; echo "exit=$?"
+
+# Lilith dan Melchior
+time nc -w 5 10.84.4.59 5000 < /dev/null; echo "exit=$?"
+time nc -w 5 10.84.4.59 5001 < /dev/null; echo "exit=$?"
+
+# Balthasar
+ping -c 2 8.8.8.8
+sh /root/soal13_magibalthasar.sh cek
+```
+
+Hasil: Unit-01 `exit=0` di kedua port. Melchior mendapat `Connection refused` dengan waktu 0,003 detik dan `exit=1`, dan Lilith juga `exit=1` dalam 0,001 sampai 0,003 detik. Counter `BRANKAS`: `ACCEPT` Unit-01 8 paket / 432 byte dan `REJECT` 4 paket / 240 byte (empat SYN dari Lilith dan Melchior).
+
+![Balthasar](assets/Soal13/Magibalthasar.png)
+
+Memasang aturan, ping 8.8.8.8, dan counter `BRANKAS`.
+
+![Unit-01](assets/Soal13/Unit-01.png)
+
+Unit-01 tersambung ke port 5000 dan 5001 (`exit=0`).
+
+![Melchior](assets/Soal13/Magimelchior.png)
+
+Melchior ditolak seketika (`Connection refused`).
+
+![Lilith](assets/Soal13/Lilith.png)
+
+Lilith ditolak seketika (`exit=1`).
+
 ## Soal 14
 Pen-Pen, pinguin Misato, hanya boleh dihubungi sesuai jadwal. Jadwal berlaku untuk ping dan TCP 80 ke Pen-Pen dari mana pun asalnya, dan jam komputer tidak boleh diubah. Pilot (Unit-01, Unit-02, Unit-00, Sachiel) boleh 08.00-16.00 WIB hanya Senin sampai Jumat; Staf Geofront (Lilith, Adam) boleh 17.00-23.00 WIB setiap hari; Terduga Dummy System (Entry-Plug, Dummy-Plug, Spy) selalu ditolak; lainnya bebas. Jadwal disimpan sebagai variabel di awal script Pen-Pen (`PILOT_START`, `PILOT_STOP`, `PILOT_DAYS`, `STAF_START`, `STAF_STOP`), diuji pada kondisi cocok dan tidak cocok. Tunjukkan hasil ping dari Unit-01, Lilith, dan Spy pada kedua kondisi.
  
@@ -810,6 +1372,376 @@ Uji dari Dummy-Plug ke lima port.
 ![Counter SCANNERV](assets/Soal16/Tokyo3-core.png)
  
 Counter `LOG` dan `REJECT` masing-masing naik 3, sama dengan tiga percobaan ke port sensitif.
+
+## Soal 17
+Sihir hitam di jalur paket: Ritsuko meninggalkan memo di meja Gendo. Paket dari Casper ke Zeruel tidak pernah sampai ke Zeruel, karena ada router yang diam-diam mengalihkannya ke tempat lain. "Cari saja router yang menjadi gateway Switch-Terminal." Gendo menyuruhmu meniru router yang diam-diam itu untuk menjebak siapa pun. Di Fuyutsuki, alihkan setiap koneksi TCP dari Magi-Casper ke Zeruel supaya sampai di Pen-Pen. Casper tidak boleh sadar. Balasan yang ia terima harus tetap terlihat datang dari Zeruel. Ping tidak dialihkan. Nyalakan listener port 9000 di Pen-Pen dan Zeruel. Dari Casper, kirim pesan ke IP Zeruel port 9000. Buktikan pesan itu muncul di Pen-Pen, bukan di Zeruel. Tunjukkan juga tabel conntrack di Fuyutsuki.
+
+### Ringkasan
+*Di Fuyutsuki, `DNAT` di `nat PREROUTING` mengalihkan setiap koneksi TCP dari Magi-Casper (`10.84.4.58`) ke Zeruel (`10.84.4.82`) menjadi ke Pen-Pen (`10.84.3.194`). Pesan dari Casper ke port 9000 muncul di Pen-Pen, bukan di Zeruel. Balasannya tetap terlihat datang dari Zeruel karena conntrack di Fuyutsuki menulis balik alamat sumbernya. Ping tidak dialihkan.*
+
+### Langkah Pengerjaan
+1. Menyalakan listener TCP 9000 di Pen-Pen dan Zeruel (`soal17_penpen.sh` dan `soal17_zeruel.sh`).
+2. Memasang aturan `DNAT` di Fuyutsuki dengan `soal17_fuyutsuki.sh` (memasang `conntrack` bila belum ada).
+3. Dari Casper mengirim pesan ke IP Zeruel port 9000, dengan koneksi dijaga terbuka beberapa detik: `(echo "pesan jebakan dari Casper"; sleep 20) | nc -w 25 10.84.4.82 9000`.
+4. Saat koneksi masih terbuka, menampilkan tabel conntrack di Fuyutsuki, lalu membandingkan log di Pen-Pen dan Zeruel.
+
+### Command
+**Fuyutsuki** — `scripts/soal17/fuyutsuki.sh`
+
+```
+#!/bin/sh
+# /root/soal17_fuyutsuki.sh  --  SOAL 17: koneksi TCP Casper -> Zeruel dialihkan (DNAT) ke Pen-Pen  (Router Fuyutsuki)
+[ "$(id -u)" = 0 ] || { echo "Harus root"; exit 1; }
+CASPER=10.84.4.58
+ZERUEL=10.84.4.82
+PENPEN=10.84.3.194
+
+if [ "$1" = cek ]; then
+  hostname
+  iptables -t nat -S PREROUTING
+  iptables -t nat -L PREROUTING -n -v
+  echo "== tabel conntrack (TCP)"
+  if command -v conntrack >/dev/null 2>&1; then conntrack -L -p tcp 2>/dev/null; else cat /proc/net/nf_conntrack 2>/dev/null; fi
+  exit 0
+fi
+
+# paket yang dibutuhkan (internet lewat Gendou, DNS dari soal4)
+need=""
+command -v iptables  >/dev/null 2>&1 || need="$need iptables"
+command -v conntrack >/dev/null 2>&1 || need="$need conntrack"
+if [ -n "$need" ]; then
+  apt-get update -qq; apt-get install -y -qq $need || echo "PERINGATAN: gagal memasang:$need"
+fi
+command -v iptables >/dev/null 2>&1 || { echo "iptables belum terpasang"; exit 1; }
+iptables -t nat -S >/dev/null 2>&1 || update-alternatives --set iptables /usr/sbin/iptables-legacy >/dev/null 2>&1
+
+# Hanya TCP dari Casper yang menuju Zeruel; ping (ICMP) dan sumber lain tidak tersentuh.
+# DNAT di PREROUTING: tujuan diganti ke Pen-Pen. Balasan Pen-Pen lewat Fuyutsuki lagi, dan
+# conntrack otomatis mengembalikan alamat sumbernya menjadi Zeruel, jadi Casper tidak curiga.
+# Tanpa SNAT/MASQUERADE: Pen-Pen melihat sumber asli (Casper).
+iptables -t nat -C PREROUTING -s $CASPER -d $ZERUEL -p tcp -j DNAT --to-destination $PENPEN 2>/dev/null || \
+  iptables -t nat -I PREROUTING 1 -s $CASPER -d $ZERUEL -p tcp -j DNAT --to-destination $PENPEN
+
+iptables -t nat -S PREROUTING
+```
+
+**Pen-Pen** — `scripts/soal17/penpen.sh` (Zeruel identik, `scripts/soal17/zeruel.sh`)
+
+```
+#!/bin/sh
+# /root/soal17_penpen.sh  --  SOAL 17: listener TCP 9000 (Pen-Pen)
+[ "$(id -u)" = 0 ] || { echo "Harus root"; exit 1; }
+PORT=9000
+LOG=/root/received_$PORT.log
+
+if [ "$1" = cek ]; then
+  hostname
+  ss -ltn 2>/dev/null | grep ":$PORT "
+  echo "== pesan yang diterima di port $PORT"
+  cat $LOG 2>/dev/null
+  exit 0
+fi
+
+# butuh nc; pasang netcat-traditional bila belum ada (internet lewat Gendou, DNS dari soal4)
+if ! command -v nc >/dev/null 2>&1; then
+  command -v apt-get >/dev/null 2>&1 && { apt-get update -qq; apt-get install -y -qq netcat-traditional; }
+fi
+command -v nc >/dev/null 2>&1 || { echo "nc tidak tersedia di node ini"; exit 1; }
+
+if ss -ltn 2>/dev/null | grep -q ":$PORT "; then echo "listener $PORT sudah jalan"; exit 0; fi
+nohup sh -c "while true; do nc -l -p $PORT >> $LOG 2>&1; done" >/dev/null 2>&1 &
+sleep 1
+ss -ltn 2>/dev/null | grep ":$PORT "
+```
+
+- `PREROUTING`: tujuan harus diganti sebelum kernel memilih rute. Kalau diganti di `POSTROUTING`, rutenya sudah ke Zeruel.
+- `-s Casper -d Zeruel -p tcp`: hanya TCP dari Casper yang dialihkan, jadi ping dan sumber lain tidak tersentuh.
+- Tanpa `SNAT` atau `MASQUERADE`: Pen-Pen melihat sumber asli (Casper).
+- Balasan Pen-Pen kembali lewat Maya ke Fuyutsuki, lalu conntrack mengembalikan alamat sumbernya menjadi Zeruel sebelum sampai ke Casper. Karena itu Casper tidak sadar.
+
+**Verifikasi**
+
+```
+# Casper
+(echo "pesan jebakan dari Casper"; sleep 20) | nc -w 25 10.84.4.82 9000
+
+# Fuyutsuki (saat koneksi masih terbuka)
+sh /root/soal17_fuyutsuki.sh cek
+
+# Pen-Pen dan Zeruel
+sh /root/soal17_<nama>.sh cek
+```
+
+Hasil: pesan `pesan jebakan dari Casper` muncul di log Pen-Pen, sedangkan log Zeruel kosong. Counter `DNAT` 1 paket / 60 byte. Tabel conntrack menampilkan satu entri `ESTABLISHED [ASSURED]`: arah asli `src=10.84.4.58 dst=10.84.4.82 dport=9000`, arah balasan `src=10.84.3.194 dst=10.84.4.58 sport=9000`.
+
+![Fuyutsuki](assets/Soal17/Fuyutsuki.png)
+
+Aturan `DNAT`, counter, dan tabel conntrack di Fuyutsuki.
+
+![Pen-Pen](assets/Soal17/PenPen.png)
+
+Pesan dari Casper diterima di Pen-Pen.
+
+![Zeruel](assets/Soal17/Zeruel.png)
+
+Log Zeruel kosong; pesan tidak sampai ke Zeruel.
+
+---
+
+## Soal 18
+Gerbang Monolith dan Radar: Monolith dan Radar menyimpan rahasia terbesar NERV, dan Shigeru menjaganya tanpa kompromi. Pasang aturan di Shigeru. Node di dalam zona boleh memulai koneksi ke mana saja, dan balasannya tetap sampai. Node di luar zona tidak boleh memulai koneksi ke dalam zona. Satu pengecualian: ping dari subnet Terminal boleh masuk. Tolak berdasarkan arah datangnya, yaitu semua yang datang dari sisi Shigeru yang menghadap Gendo. Jangan menulis subnet luar satu per satu, supaya subnet baru langsung ikut terblokir. Buktikan ping Casper ke Zeruel berhasil, sedangkan ping Lilith ke Zeruel gagal.
+
+### Ringkasan
+*Shigeru memeriksa semua paket yang masuk lewat sisi Gendou (`eth0`) dengan chain `ZONA`: `ESTABLISHED,RELATED` diterima, `echo-request` dari subnet Terminal (`10.84.4.56/29`) diterima, dan sisanya di-`DROP`. Lalu lintas yang dimulai dari Monolith dan Radar tidak diperiksa. Ping Casper ke Zeruel berhasil, sedangkan ping Lilith ke Zeruel gagal.*
+
+### Langkah Pengerjaan
+1. Memastikan Shigeru bersih dari sabotase soal 9 (`ip_forward = 1`, tidak ada rute `blackhole`, tidak ada `ip rule`, dan tabel 100 kosong).
+2. Mengambil bukti sebelum aturan: ping Casper dan Lilith ke Zeruel keduanya berhasil.
+3. Menjalankan `soal18_shigeru.sh`: membuat chain `ZONA` dan menyisipkan lompatan `-I FORWARD 1 -i eth0 -j ZONA`.
+4. Menguji ulang ping dari Casper dan Lilith ke Zeruel, lalu memeriksa counter `ZONA` dengan mode `cek`.
+
+### Command
+**Shigeru** — `scripts/soal18/Shigeru.sh`
+
+```
+#!/bin/sh
+# /root/soal18_shigeru.sh  --  SOAL 18: gerbang zona sensitif Monolith dan Radar  (Router Shigeru)
+[ "$(id -u)" = 0 ] || { echo "Harus root"; exit 1; }
+UP=eth0                      # sisi Shigeru yang menghadap Gendou (arah "luar")
+TERMINAL=10.84.4.56/29       # subnet Switch-Terminal (pengecualian: boleh mem-ping zona)
+
+if [ "$1" = cek ]; then
+  hostname
+  iptables -S FORWARD
+  iptables -L ZONA -n -v
+  exit 0
+fi
+
+# paket yang dibutuhkan (internet lewat Gendou, DNS dari soal4)
+if ! command -v iptables >/dev/null 2>&1; then
+  apt-get update -qq; apt-get install -y -qq iptables || { echo "iptables gagal dipasang"; exit 1; }
+fi
+iptables -t nat -S >/dev/null 2>&1 || update-alternatives --set iptables /usr/sbin/iptables-legacy >/dev/null 2>&1
+
+# Chain sendiri (ZONA) supaya rapi, counter terlihat, dan aman dijalankan ulang.
+iptables -N ZONA 2>/dev/null
+iptables -F ZONA
+iptables -A ZONA -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT                 # balasan untuk koneksi yang dimulai dari dalam zona
+iptables -A ZONA -s $TERMINAL -p icmp --icmp-type echo-request -j ACCEPT              # satu-satunya pengecualian: ping dari Terminal
+iptables -A ZONA -j DROP                                                              # koneksi baru dari luar ke dalam zona ditolak
+
+# Semua yang MASUK lewat sisi Gendou diperiksa chain ZONA. Berdasarkan arah (interface), bukan daftar subnet,
+# jadi subnet baru di luar zona otomatis ikut terblokir. Lalu lintas yang dimulai dari zona tidak diperiksa.
+while iptables -D FORWARD -i $UP -j ZONA 2>/dev/null; do :; done
+iptables -I FORWARD 1 -i $UP -j ZONA
+
+iptables -S FORWARD
+iptables -S ZONA
+```
+
+- Berdasarkan arah (`-i eth0`), bukan daftar subnet luar, sehingga subnet baru di luar zona otomatis ikut terblokir.
+- `ESTABLISHED,RELATED`: balasan untuk koneksi yang dimulai dari dalam zona tetap sampai.
+- Pengecualian hanya `echo-request` dari Terminal.
+- `DROP` dipilih karena zona menyimpan rahasia terbesar: tanpa balasan, pemindai di luar tidak bisa membedakan alamat yang dijaga dari yang tidak ada. Soal hanya meminta "tolak" dan ping yang gagal; bila diperlukan penolakan seketika, ganti baris terakhir dengan `REJECT --reject-with icmp-admin-prohibited`.
+
+**Verifikasi**
+
+```
+# Casper
+ping -c 3 10.84.4.82
+
+# Lilith
+ping -c 3 -W 1 10.84.4.82
+
+# Shigeru
+sh /root/soal18_shigeru.sh cek
+```
+
+Hasil: Casper berhasil ping Zeruel (sebelum dan sesudah aturan), sedangkan Lilith berhasil sebelum aturan dan gagal (100% loss) sesudahnya. Counter `ZONA`: `ESTABLISHED,RELATED` 2 paket / 168 byte, `echo-request` dari Terminal 1 paket / 84 byte, dan `DROP` 3 paket / 252 byte. Conntrack menganggap `echo-request` berikutnya dengan ID yang sama sebagai koneksi yang sudah ada, sehingga hanya yang pertama kena aturan pengecualian.
+
+![Shigeru](assets/Soal18/Shigeru.png)
+
+Pemeriksaan Shigeru yang bersih dari sabotase soal 9, pemasangan aturan, dan counter `ZONA`.
+
+![Casper sebelum](assets/Soal18/Magicasper_Sebelum.png)
+
+Casper ke Zeruel sebelum aturan: berhasil.
+
+![Casper sesudah](assets/Soal18/Magicasper_Sesudah.png)
+
+Casper ke Zeruel sesudah aturan: tetap berhasil.
+
+![Lilith sebelum](assets/Soal18/Lilith_Sebelum.png)
+
+Lilith ke Zeruel sebelum aturan: berhasil.
+
+![Lilith sesudah](assets/Soal18/Lilith_Sesudah.png)
+
+Lilith ke Zeruel sesudah aturan: gagal (100% packet loss).
+
+---
+
+## Soal 19
+Hukuman untuk sang pengkhianat: hitung mundur tinggal beberapa menit. Armisael tidak boleh lagi bicara dengan siapa pun, tapi Zeruel di sebelahnya tidak boleh ikut terhukum. Blokir semua lalu lintas masuk dan keluar Armisael, termasuk ke gateway dan tetangga satu switch. Isolasi tidak boleh dikerjakan di dalam Armisael, karena pengkhianat tidak bisa dipercaya. Untuk uji nc, nyalakan listener TCP 9000 di Armisael, Zeruel, dan Lilith. Ke Seele pakai TCP 53. Buktikan ping dan nc dari Armisael ke Seele, Zeruel, dan Lilith gagal. Buktikan ping dan nc dari Zeruel ke Seele dan Lilith berhasil.
+
+### Ringkasan
+*Armisael (`10.84.4.83`) diisolasi tanpa menyentuh Armisael sendiri. Karena Zeruel satu switch dengan Armisael, lalu lintas di antara keduanya tidak melewati Shigeru, sehingga aturan dipasang di dua tempat: di Shigeru (`FORWARD`, `INPUT`, dan `OUTPUT`) untuk gateway, Lilith, dan Seele, serta di Zeruel (`INPUT` dan `OUTPUT`) untuk tetangga satu switch. Ping dan `nc` dari Armisael ke Seele, Zeruel, dan Lilith gagal, ping Armisael ke gateway gagal, sedangkan ping dan `nc` dari Zeruel ke Seele dan Lilith berhasil.*
+
+### Langkah Pengerjaan
+1. Menyalakan listener TCP 9000 di Armisael, Zeruel, dan Lilith (`soal19_armisael.sh` dan `soal19_lilith.sh`, listener Zeruel dari soal 17). Ke Seele dipakai TCP 53.
+2. Mengambil bukti sebelum isolasi dari Armisael: ping dan `nc` ke Seele, Zeruel, dan Lilith.
+3. Menjalankan `soal19_shigeru.sh` di Shigeru dan `soal19_zeruel.sh` di Zeruel.
+4. Mengambil bukti sesudah isolasi dari Armisael (semuanya gagal) dan dari Zeruel (semuanya berhasil), serta ping Armisael ke gateway `10.84.4.81`.
+5. Memeriksa counter `DROP` di Shigeru dan Zeruel dengan mode `cek`.
+
+### Command
+**Shigeru** — `scripts/soal19/shigeru.sh`
+
+```
+#!/bin/sh
+# /root/soal19_shigeru.sh  --  SOAL 19: isolasi Armisael dari sisi Shigeru  (Router Shigeru)
+[ "$(id -u)" = 0 ] || { echo "Harus root"; exit 1; }
+ARM=10.84.4.83               # Armisael
+
+if [ "$1" = cek ]; then
+  hostname
+  echo "== FORWARD";  iptables -L FORWARD -n -v
+  echo "== INPUT";    iptables -L INPUT -n -v
+  echo "== OUTPUT";   iptables -L OUTPUT -n -v
+  exit 0
+fi
+
+if ! command -v iptables >/dev/null 2>&1; then
+  apt-get update -qq; apt-get install -y -qq iptables || { echo "iptables gagal dipasang"; exit 1; }
+fi
+iptables -t nat -S >/dev/null 2>&1 || update-alternatives --set iptables /usr/sbin/iptables-legacy >/dev/null 2>&1
+
+# Cek dulu (-C) baru sisipkan (-I): aman dijalankan ulang, dan selalu di atas aturan lain (termasuk ZONA soal 18).
+add() { iptables -C "$@" 2>/dev/null || iptables -I "$@"; }
+add FORWARD -s $ARM -j DROP     # Armisael -> Lilith, Seele, Radar, dst. (keluar)
+add FORWARD -d $ARM -j DROP     # siapa pun -> Armisael (masuk)
+add INPUT   -s $ARM -j DROP     # Armisael -> Shigeru sendiri (gateway-nya)
+add OUTPUT  -d $ARM -j DROP     # Shigeru -> Armisael (balasan dan ping dari gateway)
+
+iptables -S FORWARD
+iptables -S INPUT
+iptables -S OUTPUT
+```
+
+**Zeruel** — `scripts/soal19/zeruel.sh`
+
+```
+#!/bin/sh
+# /root/soal19_zeruel.sh  --  SOAL 19: isolasi Armisael dari sisi tetangga satu switch  (Zeruel)
+# Armisael dan Zeruel satu switch, jadi lalu lintas di antara keduanya tidak melewati Shigeru.
+# Aturan dipasang di Zeruel (bukan di Armisael) dan hanya menyentuh alamat Armisael; Zeruel ke tujuan lain bebas.
+[ "$(id -u)" = 0  ] || { echo "Harus root"; exit 1; }
+ARM=10.84.4.83               # Armisael
+
+if [ "$1" = cek ]; then
+  hostname
+  echo "== INPUT";  iptables -L INPUT -n -v
+  echo "== OUTPUT"; iptables -L OUTPUT -n -v
+  exit 0
+fi
+
+if ! command -v iptables >/dev/null 2>&1; then
+  apt-get update -qq; apt-get install -y -qq iptables || { echo "iptables gagal dipasang"; exit 1; }
+fi
+iptables -t nat -S >/dev/null 2>&1 || update-alternatives --set iptables /usr/sbin/iptables-legacy >/dev/null 2>&1
+
+add() { iptables -C "$@" 2>/dev/null || iptables -I "$@"; }
+add INPUT  -s $ARM -j DROP      # Armisael -> Zeruel (termasuk ping dan nc)
+add OUTPUT -d $ARM -j DROP      # Zeruel -> Armisael (termasuk balasan)
+
+iptables -S INPUT
+iptables -S OUTPUT
+```
+
+**Armisael** — `scripts/soal19/armisael.sh` (Lilith identik, `scripts/soal19/lilith.sh`): listener TCP 9000.
+
+```
+#!/bin/sh
+# /root/soal19_armisael.sh  --  SOAL 19: listener TCP 9000 untuk uji nc (Armisael)
+[ "$(id -u)" = 0 ] || { echo "Harus root"; exit 1; }
+PORT=9000
+LOG=/root/received_$PORT.log
+
+if [ "$1" = cek ]; then
+  hostname
+  ss -ltn 2>/dev/null | grep ":$PORT "
+  echo "== pesan yang diterima di port $PORT"
+  cat $LOG 2>/dev/null
+  exit 0
+fi
+
+command -v nc >/dev/null 2>&1 || { echo "nc tidak tersedia di node ini"; exit 1; }
+if command -v ss >/dev/null 2>&1 && ss -ltn 2>/dev/null | grep -q ":$PORT "; then echo "listener $PORT sudah jalan"; exit 0; fi
+nohup sh -c "while true; do nc -l -p $PORT >> $LOG 2>&1; done" >/dev/null 2>&1 &
+sleep 1
+ss -ltn 2>/dev/null | grep ":$PORT " || echo "listener TCP $PORT dinyalakan"
+```
+
+- `FORWARD -s/-d 10.84.4.83 DROP`: Armisael ke Lilith, Seele, dan Radar, serta sebaliknya.
+- `INPUT -s` dan `OUTPUT -d` di Shigeru: Armisael ke gateway-nya sendiri.
+- Aturan di Zeruel hanya mencocokkan alamat Armisael, jadi Zeruel ke tujuan lain tidak terhukum.
+- Isolasi dikerjakan di Shigeru dan Zeruel, bukan di dalam Armisael.
+- Aturan memakai alamat IP Armisael, sesuai soal.
+
+**Verifikasi**
+
+```
+# Armisael (sesudah isolasi, semuanya gagal)
+ping -c 3 -W 1 8.8.8.8
+ping -c 3 -W 1 10.84.4.82
+ping -c 3 -W 1 10.84.4.74
+ping -c 3 -W 1 10.84.4.81
+nc -w 2 8.8.8.8 53 < /dev/null; echo "exit=$?"
+nc -w 2 10.84.4.82 9000 < /dev/null; echo "exit=$?"
+nc -w 2 10.84.4.74 9000 < /dev/null; echo "exit=$?"
+
+# Zeruel (semuanya berhasil)
+ping -c 3 8.8.8.8
+ping -c 3 10.84.4.74
+nc -w 2 8.8.8.8 53 < /dev/null; echo "exit=$?"
+nc -w 2 10.84.4.74 9000 < /dev/null; echo "exit=$?"
+
+# Counter
+sh /root/soal19_shigeru.sh cek
+sh /root/soal19_zeruel.sh cek
+```
+
+Hasil: dari Armisael semua ping `100% packet loss` dan semua `nc` `exit=1`; dari Zeruel ping 8.8.8.8 dan Lilith berhasil serta `nc` `exit=0`. Pasangan bersih Armisael ke Zeruel: sebelum aturan di Zeruel, ping berhasil dan `nc` `exit=0`; sesudahnya ping 100% loss dan `nc` `exit=1`. Counter Shigeru: `FORWARD -s ... DROP` 10 paket / 744 byte dan `INPUT -s ... DROP` 3 paket / 252 byte (ping Armisael ke gateway). Counter Zeruel: `INPUT -s ... DROP` 5 paket / 372 byte.
+
+Catatan: pada pengambilan awal, ping Armisael ke Zeruel sudah gagal sebelum aturan dipasang (`Destination Host Unreachable`) karena Zeruel gagal mengirim ARP. Penyebabnya ada pada node Zeruel, bukan pada aturan, dan pulih setelah node di-restart lalu script soal 4, 6, 17, dan 19 dijalankan ulang. Pembanding yang valid ada pada gambar `Armisael.png`.
+
+![Armisael sebelum](assets/Soal19/Armisael_Sebelum.png)
+
+Armisael sebelum isolasi: ping dan `nc` ke Seele dan Lilith berhasil; ping ke Zeruel gagal karena masalah ARP di Zeruel (lihat catatan).
+
+![Armisael sesudah](assets/Soal19/Armisael_Sesudah.png)
+
+Armisael sesudah isolasi: ping dan `nc` ke Seele, Zeruel, dan Lilith gagal.
+
+![Armisael ke Zeruel dan gateway](assets/Soal19/Armisael.png)
+
+Pasangan bersih Armisael ke Zeruel (sebelum berhasil, sesudah gagal) dan ping Armisael ke gateway `10.84.4.81` yang gagal.
+
+![Shigeru](assets/Soal19/Shigeru.png)
+
+Memasang aturan di Shigeru dan counter awal.
+
+![Shigeru counter](assets/Soal19/Shigeru-2.png)
+
+Counter Shigeru setelah pengujian: `INPUT -s 10.84.4.83 DROP` 3 paket (ping ke gateway).
+
+![Zeruel](assets/Soal19/Zeruel.png)
+
+Zeruel dipulihkan, aturan isolasi dipasang, dan Zeruel ke Seele dan Lilith berhasil (ping dan `nc`); aturan dilepas lalu dipasang lagi untuk pembanding Armisael.
+
+![Zeruel counter](assets/Soal19/Zeruel-2.png)
+
+Counter `DROP` di Zeruel untuk alamat Armisael (5 paket / 372 byte).
  
 ## Soal 20
 NERV harus bisa dibangun ulang dengan cepat. Pilih tiga node, minimal satu router. Di tiap node, simpan rule dengan `iptables-save` ke `/root/<nama>.rules`, hapus semua rule iptables termasuk tabel nat serta rute yang ditambahkan sendiri, lalu pulihkan rule dengan `iptables-restore` dan rute dengan `/root/<nama>.sh`. Lakukan pemulihan dua kali berturut-turut; hasilnya harus sama, rule dan rute tidak dobel, dan node berfungsi seperti semula. Buktikan jumlah baris `iptables -S` dan `iptables -t nat -S` sama setelah pemulihan pertama dan kedua, dan buktikan node berfungsi lagi.
@@ -937,4 +1869,131 @@ Ping rapat dari Lilith ke Tokyo3-Core kembali kehilangan 40% setelah pemulihan.
 ![Dummy-Plug](assets/Soal20/Dummyplug.png)
  
 Port 22 dari Dummy-Plug ke Tokyo3-Core kembali ditolak seketika setelah pemulihan.
- 
+
+## Soal 20 (Gendou)
+Uji kebakaran Geofront: NERV harus bisa dibangun ulang dengan cepat. Pilih tiga node sendiri, minimal satu router. Di tiap node, simpan dulu rule dengan iptables-save ke /root/<nama>.rules. Lalu hapus semua rule iptables termasuk tabel nat, dan hapus rute yang kamu tambahkan sendiri. Pulihkan rule dengan iptables-restore, dan pulihkan rute dengan /root/<nama>.sh. Lakukan pemulihan itu dua kali berturut-turut. Hasilnya harus sama: rule dan rute tidak dobel, dan node berfungsi seperti semula. Buktikan jumlah baris iptables -S dan iptables -t nat -S sama setelah pemulihan pertama dan kedua. Buktikan juga node itu berfungsi lagi.
+
+### Ringkasan
+*Gendou dipilih sebagai router karena hanya Gendou yang memiliki isi pada tabel `filter` dan `nat` sekaligus, ditambah rute statis. Aturan disimpan, seluruh aturan (termasuk `nat`) dan rute statis dihapus, lalu dipulihkan dua kali dengan `iptables-restore` dan `/root/gendou.sh`. Jumlah baris `iptables -S` (10), `iptables -t nat -S` (5), dan `ip route` (34) sama setelah pemulihan pertama dan kedua, dan sama dengan kondisi awal. Dua node lainnya (Pen-Pen dan Tokyo3-Core) dikerjakan Aliya.*
+
+### Langkah Pengerjaan
+1. Menyimpan aturan dengan `iptables-save > /root/gendou.rules`, lalu menyimpan `iptables -S` sebagai pembanding (`awal.txt`).
+2. Menghapus seluruh aturan tabel `filter`, `nat`, dan `mangle`, mengembalikan policy ke `ACCEPT`, dan menghapus rute statis. Rute langsung (`proto kernel`) dan default route dari DHCP NAT1 dibiarkan agar Gendou tidak kehilangan koneksinya ke NAT1.
+3. Memulihkan aturan dengan `iptables-restore` dan rute dengan `/root/gendou.sh` (pembungkus soal 2 sampai 5, yang idempotent).
+4. Mengulang pemulihan satu kali lagi, lalu membandingkan hasil `hitung` dan `iptables -S` di tiap tahap dengan `diff`.
+5. Membuktikan Gendou berfungsi lagi dari Lilith: ping 8.8.8.8 dan `deb.debian.org`.
+
+### Command
+**Gendou** — `scripts/soal20/gendou.sh` (mode `simpan`, `hapus`, `pulih`, dan `hitung`)
+
+```
+#!/bin/sh
+# /root/soal20_gendou.sh -- SOAL 20: uji kebakaran (Gendou). Pakai: simpan | hapus | pulih | hitung
+[ "$(id -u)" = 0 ] || { echo "Harus root"; exit 1; }
+NAMA=gendou
+case "$1" in
+  simpan)
+    iptables-save > /root/$NAMA.rules || { echo "iptables-save gagal"; exit 1; }
+    echo "tersimpan: /root/$NAMA.rules ($(wc -l < /root/$NAMA.rules) baris)" ;;
+  hapus)
+    for t in filter nat mangle; do
+      iptables -t $t -F 2>/dev/null
+      iptables -t $t -X 2>/dev/null
+    done
+    iptables -P INPUT ACCEPT; iptables -P FORWARD ACCEPT; iptables -P OUTPUT ACCEPT
+    # Hapus rute statis yang kita tambahkan (soal 3). Rute langsung (proto kernel) dan default route
+    # dari DHCP NAT1 dibiarkan, supaya Gendou tidak kehilangan koneksinya ke NAT1.
+    ip route show | while read -r baris; do
+      case "$baris" in
+        *"proto kernel"*) continue ;;
+        default*) continue ;;
+      esac
+      ip route del $baris 2>/dev/null
+    done
+    echo "semua aturan iptables (termasuk nat) dan rute statis dihapus" ;;
+  pulih)
+    if iptables-restore < /root/$NAMA.rules; then
+      if [ -f /root/$NAMA.sh ]; then sh /root/$NAMA.sh >/dev/null 2>&1; else echo "PERINGATAN: /root/$NAMA.sh tidak ada"; fi
+      echo "pemulihan selesai"
+    else
+      echo "iptables-restore gagal"
+    fi ;;
+  hitung)
+    echo "iptables -S        : $(iptables -S | wc -l) baris"
+    echo "iptables -t nat -S : $(iptables -t nat -S | wc -l) baris"
+    echo "ip route           : $(ip route | wc -l) baris"
+    ip route ;;
+  *) echo "pakai: sh $0 simpan|hapus|pulih|hitung" ;;
+esac
+```
+
+- `iptables-save`: menyimpan seluruh aturan ke `/root/gendou.rules`.
+- `-F` dan `-X` pada tabel `filter`, `nat`, dan `mangle`: mengosongkan aturan dan chain buatan (`ZONA`, `BRANKAS` tidak ada di Gendou, tetapi perintah yang sama dipakai di semua node).
+- `ip route del` hanya untuk rute yang bukan `proto kernel` dan bukan default.
+- `iptables-restore`: mengganti seluruh aturan sekaligus sehingga pemulihan berulang tidak menghasilkan aturan ganda.
+
+**Verifikasi**
+
+```
+sh /root/soal20_gendou.sh simpan
+sh /root/soal20_gendou.sh hitung         # kondisi awal
+iptables -S > /root/awal.txt
+sh /root/soal20_gendou.sh hapus
+sh /root/soal20_gendou.sh hitung         # setelah dihancurkan
+sh /root/soal20_gendou.sh pulih
+sh /root/soal20_gendou.sh hitung         # pemulihan 1
+iptables -S > /root/pulih1.txt; iptables -t nat -S > /root/pulih1_nat.txt
+sh /root/soal20_gendou.sh pulih
+sh /root/soal20_gendou.sh hitung         # pemulihan 2
+iptables -S > /root/pulih2.txt; iptables -t nat -S > /root/pulih2_nat.txt
+diff /root/pulih1.txt /root/pulih2.txt && echo "filter sama"
+diff /root/pulih1_nat.txt /root/pulih2_nat.txt && echo "nat sama"
+diff /root/awal.txt /root/pulih2.txt && echo "sama dengan kondisi awal"
+
+# Lilith (bukti Gendou berfungsi)
+ping -c 3 8.8.8.8
+ping -c 3 deb.debian.org
+```
+
+Hasil `hitung` (baris `iptables -S` / `iptables -t nat -S` / `ip route`):
+
+| Tahap | `iptables -S` | `iptables -t nat -S` | `ip route` |
+|---|---|---|---|
+| Kondisi awal | 10 | 5 | 34 |
+| Setelah dihancurkan | 3 | 4 | 10 |
+| Pemulihan 1 | 10 | 5 | 34 |
+| Pemulihan 2 | 10 | 5 | 34 |
+
+`diff` antara pemulihan 1 dan 2 kosong untuk tabel `filter` dan `nat`, dan sama dengan kondisi awal. Setelah pemulihan, `-P INPUT DROP`, `-P FORWARD DROP`, dan `MASQUERADE` kembali. Dari Lilith, ping 8.8.8.8 berhasil sebelum dihancurkan, gagal (100% loss) saat dihancurkan, lalu berhasil lagi setelah dipulihkan, begitu juga ping `deb.debian.org`.
+
+![Kondisi awal](assets/Soal20/Gendou_KondisiAwal.png)
+
+Gendou: `simpan` dan `hitung` pada kondisi awal (10 / 5 / 34).
+
+![Dihancurkan](assets/Soal20/Gendou_Hancurkan.png)
+
+Setelah `hapus`: 3 / 4 / 10.
+
+![Pemulihan 1](assets/Soal20/Gendou_Pemulihan1.png)
+
+Pemulihan pertama: kembali 10 / 5 / 34.
+
+![Pemulihan 2](assets/Soal20/Gendou_Pemulihan2.png)
+
+Pemulihan kedua: hasil sama dengan pemulihan pertama.
+
+![Bukti Gendou](assets/Soal20/Gendou_Bukti.png)
+
+`diff` kosong, policy `DROP`, dan `MASQUERADE` kembali setelah dua kali pemulihan.
+
+![Lilith awal](assets/Soal20/Lilith_KondisiAwal.png)
+
+Lilith sebelum dihancurkan: ping 8.8.8.8 berhasil.
+
+![Lilith dihancurkan](assets/Soal20/Lilith_Hancurkan.png)
+
+Lilith saat Gendou dihancurkan: ping 8.8.8.8 gagal.
+
+![Lilith pemulihan](assets/Soal20/Lilith_Pemulihan.png)
+
+Lilith setelah pemulihan: ping 8.8.8.8 dan `deb.debian.org` berhasil.
